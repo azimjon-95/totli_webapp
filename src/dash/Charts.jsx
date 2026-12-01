@@ -27,12 +27,16 @@ export function MultiLine({ rows, series, height = 190, unit = "" }) {
         <XAxis dataKey="label" tick={AXIS} tickLine={false} axisLine={false} interval="preserveStartEnd" minTickGap={18} />
         <YAxis hide domain={[0, "auto"]} />
         <Tooltip content={<Tip unit={unit} />} cursor={{ stroke: "rgba(255,255,255,0.15)" }} />
-        {series.map(s => (
+        {series.map(s => {
+          // Nuqtalar kam bo'lsa (masalan tong 00:xx da bitta soat) — chiziq ko'rinmaydi, shuning uchun nuqta chiziladi
+          const pts = rows.filter(r => r[s.key] !== null && r[s.key] !== undefined).length;
+          return (
           <Line key={s.key} type="monotone" dataKey={s.key} name={s.name} stroke={s.color}
             strokeWidth={s.dashed ? 1.5 : 2.4} strokeDasharray={s.dashed ? "4 3" : undefined}
-            dot={rows.length <= 12 ? { r: 2.5, strokeWidth: 0, fill: s.color } : false}
+            dot={pts <= 12 ? { r: 2.5, strokeWidth: 0, fill: s.color } : false}
             activeDot={{ r: 4 }} isAnimationActive={false} connectNulls={false} />
-        ))}
+          );
+        })}
       </LineChart>
     </ResponsiveContainer>
   );
