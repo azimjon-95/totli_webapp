@@ -54,7 +54,7 @@ export default function App() {
   /* ── Men kimman: admin / filial ── */
   const meR = useResource("me", () => apiGet("/dashboard/me"), active);
   const me = meR.data;
-  const isAdmin = !!me?.isAdmin;
+  const isAdmin = !!(me?.canSwitch ?? me?.isAdmin); // ruxsati bor har kim ikkala filialni ko'radi
   const visible = useMemo(() => {
     const all = me?.branches || [];
     return isAdmin ? all.filter(b => b.id !== "test") : all.filter(b => b.id === me?.branch);
