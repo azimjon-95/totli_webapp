@@ -1,30 +1,21 @@
-// src/App.js — TOTLI Dashboard (mobile-first, full filter)
-import { useEffect, useMemo, useState, useCallback } from "react";
-import { apiGet, isInTelegram, API_BASE } from "./hooks/api";
+// src/App.js — TOTLI boshqaruv paneli (Telegram Mini App)
+// Ikkalasi (default) | Sang | To'da — pastdagi 3 ta tugma. Tepada doim ikkita "bugungi savdo" kartasi.
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { io } from "socket.io-client";
-import { LineChart, Line, XAxis, Tooltip, ResponsiveContainer, BarChart, Bar, PieChart, Pie, Cell, Legend } from "recharts";
+import { apiGet, isInTelegram, API_BASE } from "./hooks/api";
+import useResource from "./dash/useResource";
+import TodayCards from "./dash/TodayCards";
+import Compare, { ChartFallback, LazyMultiLine, LazyPie, TopProducts } from "./dash/Compare";
+import Activity, { EXP_CATS } from "./dash/Activity";
+import PrintLinks from "./dash/PrintLinks";
+import {
+  PERIODS, todayISO, dayStartISO, dayEndISO, toMoney, branchColor, haptic, isAuthError, labelShort,
+} from "./dash/format";
 import "./global.css";
 import "./app.css";
+import "./dash/dash.css";
 
-/* ── HELPERS ── */
-function toMoney(n) { return Number(n || 0).toLocaleString("uz-UZ"); }
-function todayISO() {
-  const d = new Date(), p = v => String(v).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
-}
-function monthStart() {
-  const d = new Date(); d.setDate(1);
-  const p = v => String(v).padStart(2, "0");
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-01`;
-}
-function yearStart() {
-  return `${new Date().getFullYear()}-01-01`;
-}
-function toISOStart(s) { const [y, m, d] = s.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d, 0, 0, 0)).toISOString(); }
-function toISOEnd(s) { const [y, m, d] = s.split("-").map(Number); return new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999)).toISOString(); }
-
-const fmtT = new Intl.DateTimeFormat("uz-UZ", { timeZone: "Asia/Tashkent", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
-function fmtDate(iso) { if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? String(iso) : fmtT.format(d); }
+const enc = encodeURIComponent;
 
 function useDebounce(v, d = 350) {
   const [s, set] = useState(v);
@@ -32,67 +23,17 @@ function useDebounce(v, d = 350) {
   return s;
 }
 
-/* ── EXPENSE CATEGORIES ── */
-const EXP_CATS = [
-  { key: "all", label: "Hammasi", color: "#f7c948" },
-  { key: "other", label: "Proche", color: "#a78bfa" },
-  { key: "rent", label: "Arenda", color: "#4d9fff" },
-  { key: "electric", label: "Elektr", color: "#22d3ee" },
-  { key: "supplier", label: "Firma", color: "#fb923c" },
-  { key: "cashbox", label: "Kapilka", color: "#22d47a" },
-  { key: "worker", label: "Ishchi", color: "#f472b6" },
-  { key: "lunch", label: "Abet", color: "#84cc16" },
-  { key: "taxi", label: "Taksi", color: "#facc15" },
-  { key: "master", label: "Usta", color: "#f87171" },
-  { key: "bank_tax", label: "Bank", color: "#818cf8" },
-];
-
-/* ── PERIOD PRESETS ── */
-const PERIODS = [
-  { id: "today", label: "Bugun", from: todayISO, to: todayISO },
-  { id: "month", label: "Oy", from: monthStart, to: todayISO },
-  { id: "year", label: "Yil", from: yearStart, to: todayISO },
-  { id: "custom", label: "Sana", from: null, to: null },
-];
-
-/* ── CUSTOM TOOLTIP ── */
-function CTooltip({ active, payload, label }) {
-  if (!active || !payload?.length) return null;
-  return (
-    <div style={{ background: "#1a1f2e", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, padding: "8px 12px", fontSize: 12, fontFamily: "JetBrains Mono,monospace" }}>
-      <div style={{ color: "rgba(240,242,248,0.5)", marginBottom: 4 }}>{label}:00</div>
-      {payload.map((p, i) => (
-        <div key={i} style={{ color: p.color, fontWeight: 600 }}>{p.name}: {toMoney(p.value)}</div>
-      ))}
-    </div>
-  );
-}
-
-/* ═══════════ APP ═══════════ */
 export default function App() {
+  const [today, setToday] = useState(todayISO());
+  const [view, setView] = useState("all"); // all | sang | toda (admin); xodim uchun — o'z filiali
   const [period, setPeriod] = useState("today");
-  const [from, setFrom] = useState(todayISO());
-  const [to, setTo] = useState(todayISO());
+  const [cFrom, setCFrom] = useState(todayISO());
+  const [cTo, setCTo] = useState(todayISO());
+  const [tab, setTab] = useState("all");
   const [expCat, setExpCat] = useState("all");
-  const [viewMode, setViewMode] = useState("list"); // list|chart
-  const [tab, setTab] = useState("all");  // all|sale|expense
-
-  const debFrom = useDebounce(from);
-  const debTo = useDebounce(to);
-
-  const [cards, setCards] = useState(null);
-  const [sales, setSales] = useState([]);
-  const [expenses, setExpenses] = useState([]);
-  const [todayLine, setTodayLine] = useState([]);
-  const [yesterLine, setYesterLine] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [err, setErr] = useState("");
   const [unauth, setUnauth] = useState(false);
-  const [liveFlash, setLiveFlash] = useState(false);
-
-  // Filial: admin — hammasi/Sang/To'da tanlaydi; xodim — faqat o'z filiali (server majburlaydi)
-  const [me, setMe] = useState(null);
-  const [branch, setBranch] = useState("all");
+  const [flash, setFlash] = useState(false);
+  const [online, setOnline] = useState(true);
 
   const blocked = useMemo(() => {
     const h = window.location.hostname;
@@ -100,91 +41,113 @@ export default function App() {
     if (unauth) return true;
     return !(isInTelegram() || isLocal);
   }, [unauth]);
+  const active = !blocked;
 
-  /* ── LOAD ── */
-  const loadAll = useCallback(async (f, t) => {
-    setLoading(true); setErr("");
-    try {
-      const _f = f ?? from, _t = t ?? to;
-      const q = `from=${encodeURIComponent(toISOStart(_f))}&to=${encodeURIComponent(toISOEnd(_t))}&branch=${branch}`;
-      const catQ = expCat !== "all" ? `&categoryKey=${expCat}` : "";
-      const [rep, act, ch] = await Promise.all([
-        apiGet(`/dashboard/summary?${q}`),
-        apiGet(`/dashboard/activity?${q}${catQ}`),
-        apiGet(`/dashboard/chart?${q}`),
-      ]);
-      setCards(rep.cards);
-      setSales(act.sales || []);
-      setExpenses(act.expenses || []);
-      setTodayLine(ch.today || []);
-      setYesterLine(ch.yesterday || []);
-    } catch (e) {
-      const msg = e?.message || "Xatolik";
-      if (msg.includes("UNAUTHORIZED") || msg.includes("401") || msg.includes("FORBIDDEN") || msg.includes("403")) setUnauth(true);
-      setErr(msg);
-    } finally { setLoading(false); }
-  }, [from, to, expCat, branch]);
+  /* ── Davr (Toshkent kuni bo'yicha) ── */
+  const dFrom = useDebounce(cFrom), dTo = useDebounce(cTo);
+  const [from, to] = useMemo(() => {
+    if (period === "custom") return dFrom <= dTo ? [dFrom, dTo] : [dTo, dFrom];
+    return PERIODS.find(p => p.id === period).range();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [period, dFrom, dTo, today]);
 
-  /* ── FILIAL MA'LUMOTI ── */
+  /* ── Men kimman: admin / filial ── */
+  const meR = useResource("me", () => apiGet("/dashboard/me"), active);
+  const me = meR.data;
+  const isAdmin = !!me?.isAdmin;
+  const visible = useMemo(() => {
+    const all = me?.branches || [];
+    return isAdmin ? all.filter(b => b.id !== "test") : all.filter(b => b.id === me?.branch);
+  }, [me, isAdmin]);
+  const effView = !me ? "all" : isAdmin ? view : (me.branch || "sang");
+  const multi = isAdmin && visible.length > 1;
+  const shortOf = useCallback((id) => (me?.branches || []).find(b => b.id === id)?.short || id, [me]);
+  const ready = active && !!me;
+
+  /* ── Ma'lumotlar (har biri alohida yuklanadi — tayyor bo'lgani darhol chiqadi) ── */
+  const q = `from=${enc(dayStartISO(from))}&to=${enc(dayEndISO(to))}`;
+  const fresh = (o) => (o?.fresh ? "&fresh=1" : "");
+
+  // Bugungi kartalar (hamma filial)
+  const cardsR = useResource(`cards:${today}`,
+    (o) => apiGet(`/dashboard/compare?from=${enc(dayStartISO(today))}&to=${enc(dayEndISO(today))}&branch=all${fresh(o)}`), ready);
+  // Tanlangan davr bo'yicha taqqoslash / filial hisobi
+  const cmpR = useResource(`cmp:${effView}:${from}:${to}`,
+    (o) => apiGet(`/dashboard/compare?${q}&branch=${effView}${fresh(o)}`), ready);
+  // Harakatlar
+  const actR = useResource(`act:${effView}:${from}:${to}:${expCat}`,
+    () => apiGet(`/dashboard/activity?${q}&branch=${effView}${expCat !== "all" ? `&categoryKey=${expCat}` : ""}`), ready);
+  // Bugun va kecha soatbay (faqat bitta filial + "Bugun")
+  const needHourly = ready && effView !== "all" && period === "today";
+  const hourR = useResource(`hour:${effView}:${today}`, () => apiGet(`/dashboard/chart?branch=${effView}`), needHourly);
+
+  /* ── Realtime + qayta yuklash ── */
+  const reloaders = useRef([]);
+  reloaders.current = [cardsR.reload, cmpR.reload, actR.reload, ...(needHourly ? [hourR.reload] : [])];
+  const reloadAll = useCallback(() => reloaders.current.forEach(fn => fn({ fresh: true })), []);
+
   useEffect(() => {
-    if (blocked) return;
-    apiGet("/dashboard/me").then(setMe).catch(() => { });
-  }, [blocked]);
-
-  /* ── PERIOD CHANGE ── */
-  const applyPeriod = useCallback((pid) => {
-    setPeriod(pid);
-    if (pid === "custom") return;
-    const p = PERIODS.find(x => x.id === pid);
-    if (p) { const f = p.from(), t = p.to(); setFrom(f); setTo(t); loadAll(f, t); }
-  }, [loadAll]);
-
-  /* ── INIT ── */
-  useEffect(() => {
-    if (blocked) return;
-    window.Telegram?.WebApp?.ready?.();
-    window.Telegram?.WebApp?.expand?.();
-    loadAll();
+    if (!active) return;
+    try { window.Telegram?.WebApp?.ready?.(); window.Telegram?.WebApp?.expand?.(); } catch { /* kerak emas */ }
+    let timer = null;
+    const bump = () => {
+      setFlash(true); setTimeout(() => setFlash(false), 1000);
+      clearTimeout(timer); timer = setTimeout(reloadAll, 500); // ketma-ket eventlarni bitta yuklashga birlashtiramiz
+    };
     const s = io(API_BASE, { transports: ["websocket"], withCredentials: true });
-    s.on("refresh", () => { setLiveFlash(true); setTimeout(() => setLiveFlash(false), 1200); loadAll(); });
-    s.on("dash:update", () => loadAll());
-    return () => s.close();
-  }, [blocked]);
+    s.on("connect", () => setOnline(true));
+    s.on("disconnect", () => setOnline(false));
+    s.on("refresh", bump);
+    s.on("dash:update", bump);
 
-  useEffect(() => { if (!blocked) loadAll(debFrom, debTo); }, [debFrom, debTo, expCat, branch]);
+    let hiddenAt = 0;
+    const onVis = () => {
+      if (document.hidden) { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt > 20000) { setToday(todayISO()); reloadAll(); } // ilovaga qaytganda yangilanadi
+    };
+    document.addEventListener("visibilitychange", onVis);
+    const dayTimer = setInterval(() => setToday(t => (t === todayISO() ? t : todayISO())), 60000); // yarim tundan keyin kun almashadi
+    return () => { s.close(); clearTimeout(timer); clearInterval(dayTimer); document.removeEventListener("visibilitychange", onVis); };
+  }, [active, reloadAll]);
 
-  /* ── FILTERED LISTS ── */
-  const mixed = useMemo(() => {
-    const s = sales.map(o => ({ type: "sale", at: new Date(o.createdAt).getTime(), ...o, money: o.paidTotal ?? o.total ?? 0 }));
-    const e = expenses
-      .filter(x => expCat === "all" || x.categoryKey === expCat)
-      .map(x => ({ type: "expense", at: new Date(x.createdAt).getTime(), ...x, money: x.amount ?? 0 }));
-    const src = tab === "sale" ? s : tab === "expense" ? e : [...s, ...e];
-    return src.sort((a, b) => b.at - a.at).slice(0, 60);
-  }, [sales, expenses, expCat, tab]);
+  // Grafik bo'lagini oldindan yuklab qo'yamiz (ochilganda kutmaslik uchun)
+  useEffect(() => { if (active) import("./dash/Charts"); }, [active]);
 
-  /* ── PIE DATA ── */
+  /* ── Ruxsat xatosi ── */
+  useEffect(() => {
+    const errs = [meR.error, cardsR.error, cmpR.error, actR.error];
+    if (errs.some(isAuthError)) setUnauth(true);
+  }, [meR.error, cardsR.error, cmpR.error, actR.error]);
+
+  const anyLoading = meR.loading || cardsR.loading || cmpR.loading || actR.loading;
+  const firstError = [cmpR, cardsR, actR, meR].find(r => r.error && !isAuthError(r.error))?.error;
+
+  const pickView = (id) => { if (id !== view) { haptic(); setView(id); setTab("all"); setExpCat("all"); } };
+  const pickPeriod = (id) => { haptic(); setPeriod(id); };
+
+  /* ── Hosilalar ── */
+  const cmp = cmpR.data;
+  const one = effView !== "all" ? cmp?.branches?.[0] : null;
+
+  const lineRows = useMemo(() => {
+    if (!cmp || !one) return [];
+    const yest = cmp.granularity === "hour" && hourR.data ? hourR.data.yesterday || [] : [];
+    return cmp.labels.map((key, i) => ({
+      label: labelShort(key, cmp.granularity),
+      income: one.income[i],
+      expense: one.expense[i],
+      kecha: yest[i] ? yest[i].value : undefined,
+    }));
+  }, [cmp, one, hourR.data]);
+
   const pieData = useMemo(() => {
     const map = {};
-    expenses.forEach(x => {
-      const k = x.categoryKey || "other";
-      map[k] = (map[k] || 0) + Number(x.amount || 0);
-    });
+    (actR.data?.expenses || []).forEach(x => { const k = x.categoryKey || "other"; map[k] = (map[k] || 0) + Number(x.amount || 0); });
     return Object.entries(map).map(([k, v]) => {
-      const cat = EXP_CATS.find(c => c.key === k) || { label: k, color: "#888" };
-      return { name: cat.label, value: v, color: cat.color };
+      const c = EXP_CATS.find(x => x.key === k) || { label: k, color: "#888" };
+      return { name: c.label, value: v, color: c.color };
     }).sort((a, b) => b.value - a.value);
-  }, [expenses]);
-
-  const chartData = useMemo(() => {
-    const map = new Map();
-    (todayLine || []).forEach(t => map.set(t.hour, { hour: t.hour, bugun: t.value, kecha: 0 }));
-    (yesterLine || []).forEach(y => {
-      const c = map.get(y.hour) || { hour: y.hour, bugun: 0, kecha: 0 };
-      c.kecha = y.value; map.set(y.hour, c);
-    });
-    return Array.from(map.values()).sort((a, b) => Number(a.hour) - Number(b.hour));
-  }, [todayLine, yesterLine]);
+  }, [actR.data]);
 
   if (blocked) return (
     <div className="db-block">
@@ -197,221 +160,133 @@ export default function App() {
     </div>
   );
 
-  return (
-    <div className="db-root">
-      {/* ── LIVE FLASH ── */}
-      {liveFlash && <div className="db-live-flash" />}
+  const cardBranches = visible.length ? visible : [{ id: "sang", short: "Sang", name: "Totli Sang" }, { id: "toda", short: "To'da", name: "Totli To'da" }];
+  const showBar = multi;
 
-      {/* ── HEADER ── */}
+  return (
+    <div className={`db-root dx-root${showBar ? " has-bar" : ""}`}>
+      {flash && <div className="db-live-flash" />}
+
+      {/* ── Sarlavha ── */}
       <header className="db-header">
-        <div className="db-header__logo">
-          <span className="db-header__dot" />
-          <span className="db-header__name">totli</span>
-        </div>
-        <div className="db-header__live">
-          <span className="db-live-dot" />
-          <span>jonli</span>
+        <div className="db-header__logo"><span className="db-header__dot" /><span className="db-header__name">totli</span></div>
+        <div className="dx-head__right">
+          <div className="db-header__live"><span className={`db-live-dot${online ? "" : " is-off"}`} /><span>{online ? "jonli" : "oflayn"}</span></div>
+          <button className={`dx-refresh${anyLoading ? " is-spin" : ""}`} onClick={() => { haptic(); setToday(todayISO()); reloadAll(); }} aria-label="Yangilash">↻</button>
         </div>
       </header>
 
-      {/* ── FILIAL ── */}
-      {me?.isAdmin ? (
-        <div className="db-periods">
-          {[{ id: "all", name: "Hammasi" }, ...(me.branches || []).map(b => ({ id: b.id, name: b.short || b.name }))].map(b => (
-            <button key={b.id} className={`db-period${branch === b.id ? " is-on" : ""}`} onClick={() => setBranch(b.id)}>
-              {b.name}
-            </button>
-          ))}
-        </div>
-      ) : me?.branch ? (
-        <div className="db-periods">
-          <span className="db-period is-on">{(me.branches || []).find(b => b.id === me.branch)?.name || me.branch}</span>
-        </div>
-      ) : null}
+      {firstError && <div className="db-err fadeUp">⚠ {firstError} <button className="dx-link" onClick={reloadAll}>Qayta urinish</button></div>}
 
-      {/* ── PERIOD TABS ── */}
-      <div className="db-periods">
+      {/* ── Bugungi savdo kartalari (Sang | To'da) ── */}
+      <TodayCards cmp={cardsR.data} loading={cardsR.loading || !me} branches={cardBranches}
+        view={effView} onSelect={pickView} selectable={multi} />
+
+      {/* ── Davr ── */}
+      <div className="db-periods" role="tablist">
         {PERIODS.map(p => (
-          <button key={p.id} className={`db-period${period === p.id ? " is-on" : ""}`} onClick={() => applyPeriod(p.id)}>
-            {p.label}
-          </button>
+          <button key={p.id} role="tab" aria-selected={period === p.id} className={`db-period${period === p.id ? " is-on" : ""}`} onClick={() => pickPeriod(p.id)}>{p.label}</button>
         ))}
       </div>
-
-      {/* ── CUSTOM DATE ── */}
       {period === "custom" && (
         <div className="db-dates fadeUp">
-          <input type="date" className="db-date-input" value={from} onChange={e => setFrom(e.target.value)} />
+          <input type="date" className="db-date-input" value={cFrom} max={today} onChange={e => e.target.value && setCFrom(e.target.value)} />
           <span className="db-date-sep">→</span>
-          <input type="date" className="db-date-input" value={to} onChange={e => setTo(e.target.value)} />
+          <input type="date" className="db-date-input" value={cTo} max={today} onChange={e => e.target.value && setCTo(e.target.value)} />
         </div>
       )}
 
-      {err && <div className="db-err fadeUp">⚠ {err}</div>}
-
-      {/* ── CARDS ── */}
-      <div className="db-cards">
-        <CardItem icon="💰" label="Tushgan" value={toMoney(cards?.soldTotal)} color="green" loading={loading} />
-        <CardItem icon="💸" label="Chiqim" value={toMoney(cards?.expenseSum)} color="red" loading={loading} />
-        <CardItem icon="🏦" label="Balans" value={toMoney(cards?.balance)} color="gold" loading={loading} wide />
-        <CardItem icon="📌" label="Qarz" value={toMoney(cards?.customerDebt)} color="orange" loading={loading} />
-        <CardItem icon="🏭" label="Firmaga" value={toMoney(cards?.supplierDebt)} color="purple" loading={loading} />
-      </div>
-
-      {/* ── CHART BLOCK ── */}
-      <div className="db-section">
-        <div className="db-section__head">
-          <span className="db-section__title">Soatbay tushum</span>
-          <div className="db-legend">
-            <span className="db-legend__dot" style={{ background: "#f7c948" }} />bugun
-            <span className="db-legend__dot" style={{ background: "#4d9fff", marginLeft: 8 }} />kecha
-          </div>
-        </div>
-        <div className="db-chart-wrap">
-          <ResponsiveContainer width="100%" height={150}>
-            <LineChart data={chartData} margin={{ top: 4, right: 4, left: -24, bottom: 0 }}>
-              <XAxis dataKey="hour" tick={{ fontSize: 10, fill: "rgba(240,242,248,0.4)", fontFamily: "JetBrains Mono" }} tickLine={false} axisLine={false} />
-              <Tooltip content={<CTooltip />} />
-              <Line type="monotone" dataKey="bugun" stroke="#f7c948" strokeWidth={2} dot={false} name="bugun" />
-              <Line type="monotone" dataKey="kecha" stroke="#4d9fff" strokeWidth={1.5} dot={false} strokeDasharray="4 3" name="kecha" />
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      </div>
-
-      {/* ── EXPENSE PIE ── */}
-      {pieData.length > 0 && (
-        <div className="db-section">
-          <div className="db-section__head">
-            <span className="db-section__title">Chiqim toifalari</span>
-          </div>
-          <div className="db-chart-wrap" style={{ paddingBottom: 0 }}>
-            <ResponsiveContainer width="100%" height={180}>
-              <PieChart>
-                <Pie data={pieData} cx="50%" cy="50%" innerRadius={48} outerRadius={72} dataKey="value" paddingAngle={3}>
-                  {pieData.map((e, i) => <Cell key={i} fill={e.color} stroke="none" />)}
-                </Pie>
-                <Tooltip formatter={(v) => `${toMoney(v)} so'm`} contentStyle={{ background: "#1a1f2e", border: "1px solid rgba(255,255,255,0.1)", borderRadius: 10, fontSize: 12, fontFamily: "JetBrains Mono" }} />
-                <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: 11, fontFamily: "Outfit" }} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-        </div>
+      {/* ═══ IKKALASI: raqobat ═══ */}
+      {effView === "all" && (
+        <>
+          <Compare cmp={cmp} loading={cmpR.loading} />
+          <Activity sales={actR.data?.sales} expenses={actR.data?.expenses} loading={actR.loading}
+            tab={tab} setTab={setTab} expCat={expCat} setExpCat={setExpCat} showBranch branchShort={shortOf} />
+        </>
       )}
 
-      {/* ── ACTIVITY LIST ── */}
-      <div className="db-section">
-        <div className="db-section__head">
-          <span className="db-section__title">Harakatlar</span>
-          <button className="db-view-toggle" onClick={() => setViewMode(v => v === "list" ? "chart" : "list")}>
-            {viewMode === "list" ? "📊" : "📋"}
-          </button>
-        </div>
+      {/* ═══ BITTA FILIAL: to'liq sahifa ═══ */}
+      {effView !== "all" && (
+        <>
+          <div className="db-cards">
+            <Stat icon="🧾" label="Savdo" value={one?.totals.sold} color="gold" loading={!one} />
+            <Stat icon="💰" label="Kirim" value={one?.totals.paid} color="green" loading={!one} />
+            <Stat icon="💸" label="Chiqim" value={one?.totals.expense} color="red" loading={!one} />
+            <Stat icon="📈" label="Sof" value={one?.totals.net} color="cyan" loading={!one} />
+            <Stat icon="🏦" label="Balans" value={one?.balance} color="gold" loading={!one} wide />
+            <Stat icon="📌" label="Qarz" value={one?.customerDebt} color="orange" loading={!one} />
+            <Stat icon="🏭" label="Firmaga" value={one?.supplierDebt} color="purple" loading={!one} />
+          </div>
 
-        {/* ── TAB FILTER ── */}
-        <div className="db-tabs">
-          {["all", "sale", "expense"].map(t => (
-            <button key={t} className={`db-tab${tab === t ? " is-on" : ""}`} onClick={() => setTab(t)}>
-              {t === "all" ? "Barchasi" : t === "sale" ? "Sotuvlar" : "Chiqimlar"}
+          <section className="dx-sec">
+            <div className="dx-sec__head">
+              <span className="dx-sec__title">Kirim va chiqim</span>
+              <div className="dx-legend">
+                <span><i style={{ background: "#22d47a" }} />kirim</span>
+                <span><i style={{ background: "#ff4d6d" }} />chiqim</span>
+                {lineRows.some(r => r.kecha) && <span><i style={{ background: "#4d9fff" }} />kecha</span>}
+              </div>
+            </div>
+            <div className="dx-chart">
+              {!one ? <ChartFallback /> : (
+                <Suspense fallback={<ChartFallback />}>
+                  <LazyMultiLine rows={lineRows} series={[
+                    { key: "income", name: "Kirim", color: "#22d47a" },
+                    { key: "expense", name: "Chiqim", color: "#ff4d6d" },
+                    ...(lineRows.some(r => r.kecha) ? [{ key: "kecha", name: "Kecha kirim", color: "#4d9fff", dashed: true }] : []),
+                  ]} />
+                </Suspense>
+              )}
+            </div>
+          </section>
+
+          {one && <TopProducts branches={[one]} />}
+
+          {pieData.length > 0 && (
+            <section className="dx-sec">
+              <div className="dx-sec__head"><span className="dx-sec__title">Chiqim toifalari</span></div>
+              <div className="dx-chart">
+                <Suspense fallback={<ChartFallback h={190} />}><LazyPie data={pieData} /></Suspense>
+              </div>
+            </section>
+          )}
+
+          <Activity sales={actR.data?.sales} expenses={actR.data?.expenses} loading={actR.loading}
+            tab={tab} setTab={setTab} expCat={expCat} setExpCat={setExpCat} showBranch={false} branchShort={shortOf} />
+        </>
+      )}
+
+      <PrintLinks branches={visible} />
+      <div style={{ height: 24 }} />
+
+      {/* ── Pastki 3 ta tugma: Ikkalasi | Sang | To'da ── */}
+      {showBar && (
+        <nav className="dx-bar" aria-label="Filial tanlash">
+          {[{ id: "all", label: "Ikkalasi" }, ...visible.map(b => ({ id: b.id, label: b.short || b.name }))].map(b => (
+            <button key={b.id} className={`dx-bar__btn${effView === b.id ? " is-on" : ""}`}
+              style={b.id !== "all" ? { "--bc": branchColor(b.id) } : undefined}
+              aria-pressed={effView === b.id} onClick={() => pickView(b.id)}>
+              {b.id !== "all" && <i />}{b.label}
             </button>
           ))}
-        </div>
-
-        {/* ── CATEGORY FILTER (expense only) ── */}
-        {(tab === "expense" || tab === "all") && (
-          <div className="db-cats">
-            {EXP_CATS.map(c => (
-              <button key={c.key} className={`db-cat${expCat === c.key ? " is-on" : ""}`}
-                style={expCat === c.key ? { borderColor: c.color, background: `${c.color}18`, color: c.color } : {}}
-                onClick={() => setExpCat(c.key)}>
-                {c.label}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* ── BAR CHART MODE ── */}
-        {viewMode === "chart" && (
-          <div className="db-chart-wrap fadeUp">
-            <ResponsiveContainer width="100%" height={160}>
-              <BarChart data={chartData} margin={{ top: 4, right: 4, left: -24, bottom: 0 }} barCategoryGap="30%">
-                <XAxis dataKey="hour" tick={{ fontSize: 10, fill: "rgba(240,242,248,0.4)" }} tickLine={false} axisLine={false} />
-                <Tooltip content={<CTooltip />} />
-                <Bar dataKey="bugun" fill="#f7c948" radius={[4, 4, 0, 0]} name="bugun" />
-              </BarChart>
-            </ResponsiveContainer>
-          </div>
-        )}
-
-        {/* ── LIST ── */}
-        {viewMode === "list" && (
-          <div className="db-list">
-            {loading && [0, 1, 2, 3, 4].map(i => (
-              <div key={i} className="db-row sk-row">
-                <span className="sk" style={{ width: 36, height: 36, borderRadius: 10 }} />
-                <div style={{ flex: 1, display: "flex", flexDirection: "column", gap: 6 }}>
-                  <span className="sk" style={{ width: "55%", height: 12 }} />
-                  <span className="sk" style={{ width: "35%", height: 10 }} />
-                </div>
-                <span className="sk" style={{ width: 70, height: 20, borderRadius: 8 }} />
-              </div>
-            ))}
-            {!loading && mixed.length === 0 && (
-              <div className="db-empty">Hozircha ma'lumot yo'q</div>
-            )}
-            {!loading && mixed.map((x, i) => (
-              <div key={`${x.type}-${x._id || i}`} className={`db-row db-row--${x.type} fadeUp`} style={{ animationDelay: `${i * 0.03}s` }}>
-                <div className="db-row__icon">
-                  {x.type === "sale" ? "🧁" : "💸"}
-                </div>
-                <div className="db-row__body">
-                  <div className="db-row__title">
-                    {x.type === "sale"
-                      ? (x.items?.map(it => it.name).join(", ").slice(0, 28) || "Sotuv")
-                      : (getCatLabel(x.categoryKey) + (x.title && x.title !== getCatLabel(x.categoryKey) ? ` · ${x.title}` : "")).slice(0, 28)
-                    }
-                  </div>
-                  <div className="db-row__meta">
-                    {x.type === "sale"
-                      ? <><span className="db-row__who">{x.seller?.tgName || "-"}</span><span className="db-row__time">{fmtDate(x.createdAt)}</span></>
-                      : <><span className="db-row__who">{x.spender?.tgName || "-"}</span><span className="db-row__time">{fmtDate(x.createdAt)}</span></>
-                    }
-                  </div>
-                  {x.type === "sale" && x.debtTotal > 0 && (
-                    <div className="db-row__debt">qarz: {toMoney(x.debtTotal)} so'm</div>
-                  )}
-                </div>
-                <div className={`db-row__money db-row__money--${x.type}`}>
-                  {x.type === "sale" ? "+" : "-"}{toMoney(x.money)}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div style={{ height: 24 }} />
+        </nav>
+      )}
     </div>
   );
 }
 
-/* ── HELPERS ── */
-function getCatLabel(key) {
-  return EXP_CATS.find(c => c.key === key)?.label || key || "Boshqa";
-}
-
-function CardItem({ icon, label, value, color, loading, wide }) {
+function Stat({ icon, label, value, color, loading, wide }) {
   return (
     <div className={`db-card db-card--${color}${wide ? " db-card--wide" : ""}`}>
       {loading ? (
         <>
-          <span className="sk" style={{ width: 28, height: 10, borderRadius: 6 }} />
+          <span className="sk" style={{ width: 40, height: 10, borderRadius: 6 }} />
           <span className="sk" style={{ width: "70%", height: 20, borderRadius: 8, marginTop: 6 }} />
         </>
       ) : (
         <>
           <div className="db-card__label">{icon} {label}</div>
-          <div className="db-card__value">{value} <span>so'm</span></div>
+          <div className="db-card__value">{toMoney(value)} <span>so'm</span></div>
         </>
       )}
     </div>
